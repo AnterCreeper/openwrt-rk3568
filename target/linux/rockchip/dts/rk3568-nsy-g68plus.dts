@@ -263,6 +263,23 @@
 	reset-gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_HIGH>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pcie2x1_reset>;
+
+	pcie@0,0 {
+		reg = <0x0000 0 0 0 0>;
+		device_type = "pci";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0x0000 0 0 0 0>;
+
+			led {
+				led-active-low;
+			};
+		};
+	};
 };
 
 //2x PCIE3.0x1
@@ -309,28 +326,33 @@
 				reg = <0>;
 				label = "lan3";
 				phy-handle = <&switchphy0>;
+				cpu = <&cpu_port6>;
 			};
 			ethernet-port@1 {
 				reg = <1>;
 				label = "lan2";
 				phy-handle = <&switchphy1>;
+				cpu = <&cpu_port6>;
 			};
 			ethernet-port@2 {
 				reg = <2>;
 				label = "lan1";
 				phy-handle = <&switchphy2>;
+				cpu = <&cpu_port6>;
 			};
 			ethernet-port@3 {
 				reg = <3>;
 				label = "lan0";
 				phy-handle = <&switchphy3>;
+				cpu = <&cpu_port6>;
 			};
 			ethernet-port@4 {
 				reg = <4>;
 				label = "wan";
 				phy-handle = <&switchphy4>;
+				cpu = <&cpu_port7>;
 			};
-			ethernet-port@6 {
+			cpu_port6: ethernet-port@6 {
 				reg = <6>;
 				ethernet = <&gmac1>;
 				phy-mode = "sgmii";
@@ -339,7 +361,7 @@
 					full-duplex;
 				};
 			};
-			ethernet-port@7 {
+			cpu_port7: ethernet-port@7 {
 				reg = <7>;
 				ethernet = <&gmac0>;
 				phy-mode = "rgmii";
@@ -375,20 +397,16 @@
 		leds {
 			#address-cells = <1>;
 			#size-cells = <0>;
-			led-link-spd {
-				reg = <0>;
-				type = <0x9>;
-				port = <0x1f>;
-			};
-			led-link-txd {
+
+			/*
+			 * On NSY-G68+, both RJ45 LEDs per port are driven by LANnLED1 (group 1).
+			 * Keep groups 0/2 disabled and Pn_LED_MUX (0x1B2B..0x1B2F) at identity 0x7FFF.
+			 */
+			led-link-act@1 {
 				reg = <1>;
-				type = <0x3>;
-				port = <0x1f>;
-			};
-			led-link-act {
-				reg = <2>;
-				type = <0x2>;
-				port = <0x1f>;
+				type = <2>;
+				port-mask = <0x1f>;
+				led-active-low;
 			};
 		};
 	};

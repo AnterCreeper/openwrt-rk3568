@@ -1,220 +1,495 @@
---- a/drivers/net/dsa/realtek/rtl8365mb.c
-+++ b/drivers/net/dsa/realtek/rtl8365mb.c
-@@ -108,6 +108,7 @@
+From: NSY-G68+ OpenWrt integration
+Subject: [PATCH] net: dsa: realtek: add parallel LED DT setup and debugfs for rtl8365mb
+
+Adds Device Tree parallel LED setup (disabling omitted groups, clearing
+0x1B26[1:0], keeping Pn_LED_MUX 0x1B2B..0x1B2F at identity 0x7FFF) and
+restricted debugfs at /sys/kernel/debug/rtl8365mb-led/{groups,pol,mux,reg}
+(reg writes bounded to 0x1B00..0x1B3F).
+
+On NSY-G68+, both RJ45 LEDs per port are driven solely by LANnLED1
+(group 1, active-low); Pn_LED_MUX is a global crossbar where 0x1F selects
+own port/group.
+
+---
+--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
+@@ -99,6 +99,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of_irq.h>
+ #include <linux/regmap.h>
++#include <linux/debugfs.h>
+ #include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+ #include <linux/phylink.h>
+@@ -112,6 +113,7 @@
+ 
  /* Family-specific data and limits */
  #define RTL8365MB_PHYADDRMAX		7
- #define RTL8365MB_NUM_PHYREGS		32
 +#define RTL8365MB_NUM_LEDGROUPS		3
+ #define RTL8365MB_NUM_PHYREGS		32
  #define RTL8365MB_PHYREGMAX		(RTL8365MB_NUM_PHYREGS - 1)
  #define RTL8365MB_MAX_NUM_PORTS		11
- #define RTL8365MB_MAX_NUM_EXTINTS	3
-@@ -342,6 +343,72 @@
+@@ -469,6 +471,36 @@
   */
  #define RTL8365MB_STATS_INTERVAL_JIFFIES	(3 * HZ)
  
-+/* LED control registers */
++/* Parallel LED controller registers */
 +#define RTL8365MB_LED_SYS_CONFIG		0x1B00
-+
 +#define RTL8365MB_LED_MODE_REG			0x1B02
 +#define   RTL8365MB_LED_BLINKRATE_OFFSET	1
 +#define   RTL8365MB_LED_BLINKRATE_MASK		0x000E
-+
-+/* LED blink rate values - used in LED_MODE_REG */
-+#define RTL8365MB_LED_BLINKRATE_32MS		0
-+#define RTL8365MB_LED_BLINKRATE_64MS		1
-+#define RTL8365MB_LED_BLINKRATE_128MS		2
-+#define RTL8365MB_LED_BLINKRATE_256MS		3
-+#define RTL8365MB_LED_BLINKRATE_512MS		4
-+#define RTL8365MB_LED_BLINKRATE_1024MS		5
-+#define RTL8365MB_LED_BLINKRATE_48MS		6
-+#define RTL8365MB_LED_BLINKRATE_96MS		7
-+
-+/* LED trigger event for each group */
++#define   RTL8365MB_LED_BLINKRATE_64MS		1
 +#define RTL8365MB_LED_CTRL_REG			0x1B03
 +#define   RTL8365MB_LED_CONFIG_SEL_MASK		BIT(14)
 +#define   RTL8365MB_DATA_LED_OFFSET		12
 +#define   RTL8365MB_DATA_LED_MASK		0x3000
-+#define   RTL8365MB_LED_CFG_OFFSET(led_group)	\
-+		(4 * (led_group))
-+#define   RTL8365MB_LED_CFG_MASK(led_group)	\
-+		(0xf << RTL8365MB_LED_CFG_OFFSET(led_group))
-+
-+/* LED trigger events - used in LED_CTRL_REG */
-+#define RTL8365MB_LED_OFF			0
-+#define RTL8365MB_LED_DUP_COL			1
-+#define RTL8365MB_LED_LINK_ACT			2
-+#define RTL8365MB_LED_SPD1000			3
-+#define RTL8365MB_LED_SPD100			4
-+#define RTL8365MB_LED_SPD10			5
-+#define RTL8365MB_LED_SPD1000_ACT		6
-+#define RTL8365MB_LED_SPD100_ACT		7
-+#define RTL8365MB_LED_SPD10_ACT			8
-+#define RTL8365MB_LED_SPD100_10_ACT		9
-+#define RTL8365MB_LED_LOOP_DET			10
-+#define RTL8365MB_LED_EEE			11
-+#define RTL8365MB_LED_LINK_RX			12
-+#define RTL8365MB_LED_LINK_TX			13
-+#define RTL8365MB_LED_MASTER			14
-+#define RTL8365MB_LED_ACT			15
-+
-+/* LED IO enable for led groups */
-+#define RTL8365MB_PARA_LED_IO_EN_REG1		0x1B24
-+#define RTL8365MB_PARA_LED_IO_EN_REG2		0x1B25
-+#define RTL8365MB_PARA_LED_IO_EN_REG3		0x1B33
-+
-+#define RTL8365MB_PARA_LED_IO_EN_L_REG(led_group) \
-+		((led_group) <= 1 ? RTL8365MB_PARA_LED_IO_EN_REG1 : \
-+		 (led_group) == 2 ? RTL8365MB_PARA_LED_IO_EN_REG2 : \
-+		 0x0)
-+#define   RTL8365MB_PARA_LED_IO_EN_L_OFFSET(led_group) \
-+		(((led_group) % 2) * 8)
-+#define   RTL8365MB_PARA_LED_IO_EN_L_MASK(led_group) \
-+		(0xff << RTL8365MB_PARA_LED_IO_EN_L_OFFSET(led_group))
-+
-+#define RTL8365MB_PARA_LED_IO_EN_H_REG \
-+		RTL8365MB_PARA_LED_IO_EN_REG3
-+#define   RTL8365MB_PARA_LED_IO_EN_H_OFFSET(led_group) \
-+		((led_group) * 2)
-+#define   RTL8365MB_PARA_LED_IO_EN_H_MASK(led_group) \
-+		(0x3 << RTL8365MB_PARA_LED_IO_EN_H_OFFSET(led_group))
++#define   RTL8365MB_LED_CFG_OFFSET(g)		(4 * (g))
++#define   RTL8365MB_LED_CFG_MASK(g)		(0xf << RTL8365MB_LED_CFG_OFFSET(g))
++#define RTL8365MB_LED_TYPE_OFF			0
++#define RTL8365MB_LED_TYPE_MAX			15
++#define RTL8365MB_LED_ACTIVE_LOW_CFG0		0x1B0E
++#define RTL8365MB_LED_ACTIVE_LOW_CFG1		0x1B0F
++#define RTL8365MB_LED_ACTIVE_LOW_CFG2		0x1B10
++#define RTL8365MB_PARA_LED_IO_EN1		0x1B24
++#define RTL8365MB_PARA_LED_IO_EN2		0x1B25
++#define RTL8365MB_SCAN0_LED_IO_EN1		0x1B26
++#define   RTL8365MB_LED_SERI_DATA_EN_MASK	BIT(1)
++#define   RTL8365MB_LED_SERI_CLK_EN_MASK	BIT(0)
++#define RTL8365MB_P0_LED_MUX_REG		0x1B2B
++#define RTL8365MB_LED_MUX_IDENTITY		0x7FFF
++#define RTL8365MB_PARA_LED_IO_EN3		0x1B33
++#define RTL8365MB_LED_REG_MIN			0x1B00
++#define RTL8365MB_LED_REG_MAX			0x1B3F
++#define RTL8365MB_GPIO_I_X2_REG			0x1D1B
++#define RTL8365MB_GPIO_I_X3_REG			0x1D1C
 +
  enum rtl8365mb_mib_counter_index {
  	RTL8365MB_MIB_ifInOctets,
  	RTL8365MB_MIB_dot3StatsFCSErrors,
-@@ -2283,6 +2350,125 @@ static int rtl8365mb_reset_chip(struct realtek_priv *priv)
+@@ -2878,6 +2910,406 @@
  					20000, 1e6);
  }
  
-+static void rtl8365mb_init_led(struct realtek_priv *priv)
++static struct dentry *rtl8365mb_led_dbg_root;
++
++static int rtl8365mb_led_set_mode(struct realtek_priv *priv, u32 mode)
 +{
-+	/* copied from drivers/net/phy/rtl8367.c:
-+		rtl8367_led_op_select_parallel(struct rtl8366_smi *) */
-+	regmap_write(priv->map, RTL8365MB_LED_SYS_CONFIG, 0x1472);
-+
-+	/* Set blink rate, TODO: make this configurable */
-+	regmap_update_bits(priv->map, RTL8365MB_LED_MODE_REG,
-+			   RTL8365MB_LED_BLINKRATE_MASK,
-+			   RTL8365MB_LED_BLINKRATE_64MS << RTL8365MB_LED_BLINKRATE_OFFSET);
-+
-+	return;
++	return regmap_update_bits(priv->map, RTL8365MB_LED_CTRL_REG,
++				  RTL8365MB_LED_CONFIG_SEL_MASK |
++				  RTL8365MB_DATA_LED_MASK,
++				  RTL8365MB_LED_CONFIG_SEL_MASK |
++				  FIELD_PREP(RTL8365MB_DATA_LED_MASK, mode));
 +}
 +
-+static int rtl8365mb_set_ledgroup_port(struct realtek_priv *priv,
-+				       u32 led_group, u32 port)
++static int rtl8365mb_led_init_parallel(struct realtek_priv *priv)
 +{
-+	int ret;
-+	u32 lo, hi;
++	int ret, p;
 +
-+	lo = FIELD_GET(GENMASK(7, 0), port);
-+	hi = FIELD_GET(GENMASK(9, 8), port);
-+
-+	ret = regmap_update_bits(priv->map, RTL8365MB_PARA_LED_IO_EN_L_REG(led_group),
-+				 RTL8365MB_PARA_LED_IO_EN_L_MASK(led_group),
-+				 lo << RTL8365MB_PARA_LED_IO_EN_L_OFFSET(led_group));
++	ret = regmap_write(priv->map, RTL8365MB_LED_SYS_CONFIG, 0x1472);
 +	if (ret)
 +		return ret;
 +
-+	ret = regmap_update_bits(priv->map, RTL8365MB_PARA_LED_IO_EN_H_REG,
-+				 RTL8365MB_PARA_LED_IO_EN_H_MASK(led_group),
-+				 hi << RTL8365MB_PARA_LED_IO_EN_H_OFFSET(led_group));
++	ret = regmap_update_bits(priv->map, RTL8365MB_SCAN0_LED_IO_EN1,
++				 RTL8365MB_LED_SERI_CLK_EN_MASK |
++				 RTL8365MB_LED_SERI_DATA_EN_MASK, 0);
 +	if (ret)
 +		return ret;
++
++	ret = regmap_update_bits(priv->map, RTL8365MB_LED_MODE_REG,
++				 RTL8365MB_LED_BLINKRATE_MASK,
++				 RTL8365MB_LED_BLINKRATE_64MS <<
++				 RTL8365MB_LED_BLINKRATE_OFFSET);
++	if (ret)
++		return ret;
++
++	for (p = 0; p < 5; p++) {
++		ret = regmap_write(priv->map, RTL8365MB_P0_LED_MUX_REG + p,
++				   RTL8365MB_LED_MUX_IDENTITY);
++		if (ret)
++			return ret;
++	}
 +
 +	return 0;
 +}
 +
-+static int rtl8365mb_set_ledgroup_type(struct realtek_priv *priv,
-+				       u32 led_group, u32 type)
++static int rtl8365mb_led_set_type(struct realtek_priv *priv, u32 group, u32 type)
 +{
++	int ret = regmap_update_bits(priv->map, RTL8365MB_LED_CTRL_REG,
++				     RTL8365MB_LED_CONFIG_SEL_MASK, 0);
++	if (ret)
++		return ret;
++
++	return regmap_update_bits(priv->map, RTL8365MB_LED_CTRL_REG,
++				  RTL8365MB_LED_CFG_MASK(group),
++				  type << RTL8365MB_LED_CFG_OFFSET(group));
++}
++
++static int rtl8365mb_led_set_pm(struct realtek_priv *priv, u32 group, u32 pm)
++{
++	u32 lo = FIELD_GET(GENMASK(7, 0), pm);
++	u32 hi = FIELD_GET(GENMASK(9, 8), pm);
++	u32 reg = RTL8365MB_PARA_LED_IO_EN1 + group / 2;
++	u32 off = (group % 2) * 8;
 +	int ret;
++
++	ret = regmap_update_bits(priv->map, reg, 0xff << off, lo << off);
++	if (ret)
++		return ret;
++
++	return regmap_update_bits(priv->map, RTL8365MB_PARA_LED_IO_EN3,
++				  0x3 << (group * 2), hi << (group * 2));
++}
++
++static int rtl8365mb_led_set_pol(struct realtek_priv *priv, u32 port, u32 group,
++				 bool al)
++{
++	u32 reg, shift;
++
++	if (port < 4) {
++		reg = RTL8365MB_LED_ACTIVE_LOW_CFG0;
++		shift = port * 4 + group;
++	} else if (port < 8) {
++		reg = RTL8365MB_LED_ACTIVE_LOW_CFG1;
++		shift = (port - 4) * 4 + group;
++	} else {
++		reg = RTL8365MB_LED_ACTIVE_LOW_CFG2;
++		shift = (port - 8) * 4 + group;
++	}
++
++	return regmap_update_bits(priv->map, reg, BIT(shift),
++				  al ? BIT(shift) : 0);
++}
++
++static int rtl8365mb_led_groups_show(struct seq_file *s, void *unused)
++{
++	struct realtek_priv *priv = s->private;
++	u32 b03 = 0, e1 = 0, e2 = 0, e3 = 0;
++	int g;
++
++	regmap_read(priv->map, RTL8365MB_LED_CTRL_REG, &b03);
++	regmap_read(priv->map, RTL8365MB_PARA_LED_IO_EN1, &e1);
++	regmap_read(priv->map, RTL8365MB_PARA_LED_IO_EN2, &e2);
++	regmap_read(priv->map, RTL8365MB_PARA_LED_IO_EN3, &e3);
++	for (g = 0; g < RTL8365MB_NUM_LEDGROUPS; g++) {
++		u32 lo = (g < 2) ? ((e1 >> (g * 8)) & 0xff) : (e2 & 0xff);
++		u32 pm = lo | (((e3 >> (g * 2)) & 3) << 8);
++
++		seq_printf(s, "group %d: type=%u pm=0x%x\n", g,
++			   (b03 >> (4 * g)) & 0xf, pm);
++	}
++	seq_printf(s, "mode=%u sel=%u raw_b03=0x%04x\n",
++		   (b03 >> 12) & 3, (b03 >> 14) & 1, b03);
++	return 0;
++}
++
++static int rtl8365mb_led_groups_open(struct inode *inode, struct file *filp)
++{
++	return single_open(filp, rtl8365mb_led_groups_show, inode->i_private);
++}
++
++static ssize_t rtl8365mb_led_groups_write(struct file *filp,
++					  const char __user *ubuf,
++					  size_t len, loff_t *ppos)
++{
++	struct seq_file *s = filp->private_data;
++	struct realtek_priv *priv = s->private;
++	char buf[128];
++	int t[3], pm[3], mode = -1, n, i;
++	ssize_t ret;
++
++	ret = simple_write_to_buffer(buf, sizeof(buf) - 1, ppos, ubuf, len);
++	if (ret < 0)
++		return ret;
++	buf[ret] = '\0';
++	pm[0] = pm[1] = pm[2] = 0x1f;
++	n = sscanf(buf, "%i %i %i %i %i %i %i",
++		   &t[0], &t[1], &t[2], &pm[0], &pm[1], &pm[2], &mode);
++	if (n < 3)
++		return -EINVAL;
++	for (i = 0; i < RTL8365MB_NUM_LEDGROUPS; i++) {
++		if (t[i] < 0 || t[i] > RTL8365MB_LED_TYPE_MAX ||
++		    pm[i] < 0 || pm[i] > 0x3ff)
++			return -EINVAL;
++	}
++	if (n >= 7 && (mode < 0 || mode > 3))
++		return -EINVAL;
++
++	for (i = 0; i < RTL8365MB_NUM_LEDGROUPS; i++)
++		if (rtl8365mb_led_set_pm(priv, i, 0))
++			return -EIO;
++	for (i = 0; i < RTL8365MB_NUM_LEDGROUPS; i++)
++		if (rtl8365mb_led_set_type(priv, i, t[i]) ||
++		    rtl8365mb_led_set_pm(priv, i, pm[i]))
++			return -EIO;
++	if (n >= 7 && rtl8365mb_led_set_mode(priv, mode))
++		return -EIO;
++
++	return len;
++}
++
++static const struct file_operations rtl8365mb_led_groups_fops = {
++	.owner = THIS_MODULE,
++	.open = rtl8365mb_led_groups_open,
++	.read = seq_read,
++	.write = rtl8365mb_led_groups_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int rtl8365mb_led_pol_show(struct seq_file *s, void *unused)
++{
++	struct realtek_priv *priv = s->private;
++	u32 v0 = 0, v1 = 0, v2 = 0;
++
++	regmap_read(priv->map, RTL8365MB_LED_ACTIVE_LOW_CFG0, &v0);
++	regmap_read(priv->map, RTL8365MB_LED_ACTIVE_LOW_CFG1, &v1);
++	regmap_read(priv->map, RTL8365MB_LED_ACTIVE_LOW_CFG2, &v2);
++	seq_printf(s, "1b0e=0x%04x 1b0f=0x%04x 1b10=0x%04x\n", v0, v1, v2);
++	return 0;
++}
++
++static int rtl8365mb_led_pol_open(struct inode *inode, struct file *filp)
++{
++	return single_open(filp, rtl8365mb_led_pol_show, inode->i_private);
++}
++
++static ssize_t rtl8365mb_led_pol_write(struct file *filp,
++				       const char __user *ubuf,
++				       size_t len, loff_t *ppos)
++{
++	struct seq_file *s = filp->private_data;
++	struct realtek_priv *priv = s->private;
++	char buf[64];
++	int port, group, al;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	if (sscanf(buf, "%i %i %i", &port, &group, &al) != 3)
++		return -EINVAL;
++	if (port < 0 || port > 9 || group < 0 || group >= RTL8365MB_NUM_LEDGROUPS ||
++	    (al != 0 && al != 1))
++		return -EINVAL;
++	if (rtl8365mb_led_set_pol(priv, port, group, al))
++		return -EIO;
++	return len;
++}
++
++static const struct file_operations rtl8365mb_led_pol_fops = {
++	.owner = THIS_MODULE,
++	.open = rtl8365mb_led_pol_open,
++	.read = seq_read,
++	.write = rtl8365mb_led_pol_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int rtl8365mb_led_mux_show(struct seq_file *s, void *unused)
++{
++	struct realtek_priv *priv = s->private;
++	int p;
++
++	for (p = 0; p < 5; p++) {
++		u32 v = 0;
++
++		regmap_read(priv->map, RTL8365MB_P0_LED_MUX_REG + p, &v);
++		seq_printf(s, "p%d reg=0x%04x val=0x%04x f0=%u f1=%u f2=%u\n",
++			   p, RTL8365MB_P0_LED_MUX_REG + p, v & 0x7fff,
++			   v & 0x1f, (v >> 5) & 0x1f, (v >> 10) & 0x1f);
++	}
++	return 0;
++}
++
++static int rtl8365mb_led_mux_open(struct inode *inode, struct file *filp)
++{
++	return single_open(filp, rtl8365mb_led_mux_show, inode->i_private);
++}
++
++static ssize_t rtl8365mb_led_mux_write(struct file *filp,
++				       const char __user *ubuf,
++				       size_t len, loff_t *ppos)
++{
++	struct seq_file *s = filp->private_data;
++	struct realtek_priv *priv = s->private;
++	char buf[64];
++	int port, f0, f1, f2;
 +	u32 val;
 +
-+	ret = regmap_update_bits(priv->map,
-+				 RTL8365MB_LED_CTRL_REG,
-+				 RTL8365MB_LED_CONFIG_SEL_MASK,
-+				 0);
-+	if (ret)
-+		return ret;
-+
-+	val = type << RTL8365MB_LED_CFG_OFFSET(led_group);
-+	ret = regmap_update_bits(priv->map,
-+				 RTL8365MB_LED_CTRL_REG,
-+				 RTL8365MB_LED_CFG_MASK(led_group),
-+				 val);
-+	if (ret)
-+		return ret;
-+
-+	return 0;
-+}
-+
-+static int rtl8365mb_setup_led(struct realtek_priv *priv,
-+			       struct fwnode_handle *led_fwnode)
-+{
-+	u32 led_group, port, type;
-+	int ret;
-+
-+	ret = fwnode_property_read_u32(led_fwnode, "reg", &led_group);
-+	if (ret)
-+		return ret;
-+
-+	if (led_group >= RTL8365MB_NUM_LEDGROUPS) {
-+		dev_warn(priv->dev, "Invalid LED reg %d", led_group);
++	if (len >= sizeof(buf))
 +		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	if (sscanf(buf, "%i %i %i %i", &port, &f0, &f1, &f2) != 4)
++		return -EINVAL;
++	if (port < 0 || port > 4 || f0 < 0 || f0 > 31 ||
++	    f1 < 0 || f1 > 31 || f2 < 0 || f2 > 31)
++		return -EINVAL;
++	val = (f0 & 0x1f) | ((f1 & 0x1f) << 5) | ((f2 & 0x1f) << 10);
++	if (regmap_write(priv->map, RTL8365MB_P0_LED_MUX_REG + port, val))
++		return -EIO;
++	return len;
++}
++
++static const struct file_operations rtl8365mb_led_mux_fops = {
++	.owner = THIS_MODULE,
++	.open = rtl8365mb_led_mux_open,
++	.read = seq_read,
++	.write = rtl8365mb_led_mux_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int rtl8365mb_led_reg_show(struct seq_file *s, void *unused)
++{
++	struct realtek_priv *priv = s->private;
++	u32 addr, v = 0;
++
++	for (addr = RTL8365MB_LED_REG_MIN; addr <= 0x1B3A; addr++) {
++		if (!regmap_read(priv->map, addr, &v))
++			seq_printf(s, "0x%04x: 0x%04x\n", addr, v);
 +	}
-+
-+	/* TODO: add port from port node */
-+	ret = fwnode_property_read_u32(led_fwnode, "port", &port);
-+	if (ret)
-+		return ret;
-+	ret = fwnode_property_read_u32(led_fwnode, "type", &type);
-+	if (ret)
-+		return ret;
-+
-+	rtl8365mb_set_ledgroup_port(priv, led_group, port);
-+	rtl8365mb_set_ledgroup_type(priv, led_group, type);
-+
-+	dev_info(priv->dev, "setup LED group %d with type %d\n", led_group, type);
-+
++	if (!regmap_read(priv->map, RTL8365MB_GPIO_I_X2_REG, &v))
++		seq_printf(s, "0x%04x: 0x%04x\n", RTL8365MB_GPIO_I_X2_REG, v);
++	if (!regmap_read(priv->map, RTL8365MB_GPIO_I_X3_REG, &v))
++		seq_printf(s, "0x%04x: 0x%04x\n", RTL8365MB_GPIO_I_X3_REG, v);
 +	return 0;
 +}
 +
-+static int rtl8365mb_setup_leds(struct realtek_priv *priv)
++static int rtl8365mb_led_reg_open(struct inode *inode, struct file *filp)
++{
++	return single_open(filp, rtl8365mb_led_reg_show, inode->i_private);
++}
++
++static ssize_t rtl8365mb_led_reg_write(struct file *filp,
++				       const char __user *ubuf,
++				       size_t len, loff_t *ppos)
++{
++	struct seq_file *s = filp->private_data;
++	struct realtek_priv *priv = s->private;
++	char buf[64];
++	unsigned int addr, val;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	if (sscanf(buf, "%i %i", &addr, &val) != 2)
++		return -EINVAL;
++	if (addr < RTL8365MB_LED_REG_MIN || addr > RTL8365MB_LED_REG_MAX ||
++	    val > 0xFFFF)
++		return -EINVAL;
++	if (regmap_write(priv->map, addr, val))
++		return -EIO;
++	return len;
++}
++
++static const struct file_operations rtl8365mb_led_reg_fops = {
++	.owner = THIS_MODULE,
++	.open = rtl8365mb_led_reg_open,
++	.read = seq_read,
++	.write = rtl8365mb_led_reg_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static void rtl8365mb_led_setup_debugfs(struct realtek_priv *priv)
++{
++	struct dentry *dir;
++
++	dir = debugfs_create_dir("rtl8365mb-led", NULL);
++	if (IS_ERR_OR_NULL(dir))
++		return;
++	rtl8365mb_led_dbg_root = dir;
++	debugfs_create_file("groups", 0600, dir, priv, &rtl8365mb_led_groups_fops);
++	debugfs_create_file("pol", 0600, dir, priv, &rtl8365mb_led_pol_fops);
++	debugfs_create_file("mux", 0600, dir, priv, &rtl8365mb_led_mux_fops);
++	debugfs_create_file("reg", 0600, dir, priv, &rtl8365mb_led_reg_fops);
++}
++
++static void rtl8365mb_setup_leds(struct realtek_priv *priv)
 +{
 +	struct device_node *leds_np, *led_np;
-+	int ret = 0;
++	u32 mode, group, type, pm, i;
++	bool has_mode;
 +
 +	leds_np = of_get_child_by_name(priv->dev->of_node, "leds");
-+	if (!leds_np) {
-+		dev_dbg(priv->dev, "missing child leds node\n");
-+		return 0;
++	if (!leds_np)
++		return;
++
++	if (rtl8365mb_led_init_parallel(priv))
++		dev_warn(priv->dev, "failed to init parallel LED\n");
++
++	for (i = 0; i < RTL8365MB_NUM_LEDGROUPS; i++) {
++		rtl8365mb_led_set_pm(priv, i, 0);
++		rtl8365mb_led_set_type(priv, i, RTL8365MB_LED_TYPE_OFF);
 +	}
++
++	has_mode = !of_property_read_u32(leds_np, "mode", &mode) && mode <= 3;
 +
 +	for_each_child_of_node(leds_np, led_np) {
-+		ret = rtl8365mb_setup_led(priv, of_fwnode_handle(led_np));
-+		if (ret) {
-+			of_node_put(led_np);
-+			break;
++		int err = 0;
++
++		if (of_property_read_u32(led_np, "reg", &group) ||
++		    group >= RTL8365MB_NUM_LEDGROUPS ||
++		    of_property_read_u32(led_np, "type", &type) ||
++		    type > RTL8365MB_LED_TYPE_MAX)
++			continue;
++
++		if (of_property_read_u32(led_np, "port-mask", &pm) &&
++		    of_property_read_u32(led_np, "port", &pm))
++			pm = 0x1f;
++
++		if (type == RTL8365MB_LED_TYPE_OFF)
++			pm = 0;
++
++		if (rtl8365mb_led_set_type(priv, group, type) ||
++		    rtl8365mb_led_set_pm(priv, group, pm))
++			err = 1;
++
++		if (of_property_read_bool(led_np, "led-active-low")) {
++			u32 port;
++
++			for (port = 0; port < priv->num_ports; port++) {
++				if ((pm & BIT(port)) &&
++				    rtl8365mb_led_set_pol(priv, port, group, true))
++					err = 1;
++			}
 +		}
++
++		if (err)
++			dev_warn(priv->dev, "LED group %u DT setup incomplete\n", group);
 +	}
 +
-+	of_node_put(leds_np);
-+	if (ret)
-+		return ret;
++	if (has_mode && !of_get_child_count(leds_np))
++		rtl8365mb_led_set_mode(priv, mode);
 +
-+	return 0;
++	of_node_put(leds_np);
 +}
 +
  static int rtl8365mb_setup(struct dsa_switch *ds)
  {
  	struct realtek_priv *priv = ds->priv;
-@@ -2368,6 +2554,10 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
+@@ -3056,6 +3488,10 @@
  	/* Start statistics counter polling */
  	rtl8365mb_stats_setup(priv);
  
-+	/* Setup LEDs */
-+	rtl8365mb_init_led(priv);
++	/* Setup parallel LEDs and restricted debugfs (non-fatal) */
 +	rtl8365mb_setup_leds(priv);
++	rtl8365mb_led_setup_debugfs(priv);
 +
  	return 0;
  
  out_teardown_irq:
+@@ -3069,6 +3505,8 @@
+ {
+ 	struct realtek_priv *priv = ds->priv;
+ 
++	debugfs_remove_recursive(rtl8365mb_led_dbg_root);
++	rtl8365mb_led_dbg_root = NULL;
+ 	rtl8365mb_stats_teardown(priv);
+ 	rtl8365mb_irq_teardown(priv);
+ }

@@ -1,0 +1,35 @@
+From: NSY-G68+ OpenWrt integration
+Subject: [PATCH] net: dsa: add optional per-user-port cpu phandle binding
+
+Allows user ports in Device Tree to bind to a specific CPU conduit port
+via `cpu = <&cpu_portX>;` in dsa_tree_setup_cpu_ports().
+
+---
+--- a/net/dsa/dsa.c
++++ b/net/dsa/dsa.c
+@@ -429,6 +429,25 @@
+ static int dsa_tree_setup_cpu_ports(struct dsa_switch_tree *dst)
+ {
+ 	struct dsa_port *preferred_cpu_dp, *cpu_dp, *dp;
++	struct device_node *cpu_np;
++
++	/* Optional per-user-port CPU conduit binding via "cpu" phandle */
++	list_for_each_entry(dp, &dst->ports, list) {
++		if (!dsa_port_is_user(dp) || !dp->dn)
++			continue;
++
++		cpu_np = of_parse_phandle(dp->dn, "cpu", 0);
++		if (!cpu_np)
++			continue;
++
++		list_for_each_entry(cpu_dp, &dst->ports, list) {
++			if (dsa_port_is_cpu(cpu_dp) && cpu_dp->dn == cpu_np) {
++				dp->cpu_dp = cpu_dp;
++				break;
++			}
++		}
++		of_node_put(cpu_np);
++	}
+ 
+ 	list_for_each_entry(cpu_dp, &dst->ports, list) {
+ 		if (!dsa_port_is_cpu(cpu_dp))

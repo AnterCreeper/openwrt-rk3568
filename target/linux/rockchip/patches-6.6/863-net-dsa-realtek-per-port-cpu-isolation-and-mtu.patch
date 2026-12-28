@@ -1,0 +1,37 @@
+From: NSY-G68+ OpenWrt integration
+Subject: [PATCH] net: dsa: realtek: isolate user ports to assigned CPU port and set MTU on all CPU ports
+
+Uses dp->cpu_dp (when bound via 862) to isolate each user port to its
+assigned CPU port instead of all CPU ports, and configures MTU on every
+CPU port.
+
+---
+--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
+@@ -3422,8 +3422,10 @@
+ 		if (!dsa_port_is_user(dp))
+ 			continue;
+ 
+-		/* Forward only to the CPU */
++		/* Forward only to its assigned CPU port (or all CPU ports if unset) */
+ 		ret = rtl8365mb_port_set_isolation(priv, dp->index,
++						   dp->cpu_dp ?
++						   BIT(dp->cpu_dp->index) :
+ 						   upports_mask);
+ 		if (ret)
+ 			goto out_teardown_irq;
+@@ -3463,9 +3465,11 @@
+ 	if (ret)
+ 		goto out_teardown_irq;
+ 
+-	ret = rtl8365mb_port_change_mtu(ds, cpu->trap_port, ETH_DATA_LEN);
+-	if (ret)
+-		goto out_teardown_irq;
++	dsa_switch_for_each_cpu_port(dp, ds) {
++		ret = rtl8365mb_port_change_mtu(ds, dp->index, ETH_DATA_LEN);
++		if (ret)
++			goto out_teardown_irq;
++	}
+ 
+ 	ds->assisted_learning_on_cpu_port = true;
+ 	ds->fdb_isolation = true;
